@@ -1,7 +1,8 @@
-// Token Radar dashboard (radar-3, evidence-first). Reads window.RADAR from data.js, written
-// beside this page by main.ts, and renders: the full 758-protocol accounting and held-out model
-// validation on the cover, a ranked board of pre-token protocols with costed farm/watch/skip
-// verdicts and rank ranges, a separate Live view, a detail drawer, and a sandbox that recomputes
+// Token Radar dashboard (radar-4, evidence-first). Reads window.RADAR from data.js, written
+// beside this page by main.ts, and renders: the full 758-protocol accounting, held-out model
+// validation and cross-validated token odds on the cover, a ranked board of pre-token protocols
+// with costed farm/watch/skip verdicts, token odds and rank ranges, a Live view, a detail
+// drawer, and a sandbox that recomputes
 // every row with scoreOf, the same arithmetic as lib/model.ts. No network: all bytes are local.
 (function () {
   'use strict';
@@ -182,6 +183,7 @@
       else if (key === 'growth') { av = a.change_7d === null ? -Infinity : a.change_7d; bv = b.change_7d === null ? -Infinity : b.change_7d; }
       else if (key === 'age') { av = a.age_days === null ? Infinity : a.age_days; bv = b.age_days === null ? Infinity : b.age_days; }
       else if (key === 'rank') { av = a.rank; bv = b.rank; }
+      else if (key === 'odds') { av = a.token_odds; bv = b.token_odds; }
       else { av = shownImplied(a); bv = shownImplied(b); }
       if (av < bv) return -state.dir;
       if (av > bv) return state.dir;
@@ -190,7 +192,7 @@
   }
 
   function evidenceStrip() {
-    var a = DATA.evidence.accounting, f = DATA.evidence.fit, c = DATA.evidence.calibration;
+    var a = DATA.evidence.accounting, f = DATA.evidence.fit, o = DATA.evidence.odds;
     function cell(title, body) {
       return el('div', { class: 'evidence-cell' }, el('b', { text: title }), el('span', { text: body }));
     }
@@ -209,12 +211,13 @@
         '): radar-3 median |log10 error| ' + f.radar3_test.median_abs_log10 + ', ' + f.radar3_test.within_2x_pct +
         '% within 2\u00D7, ' + f.radar3_test.within_5x_pct + '% within 5\u00D7 \u2014 vs retired radar-2 ' +
         f.radar2_test.median_abs_log10 + ' / ' + f.radar2_test.within_2x_pct + '% / ' + f.radar2_test.within_5x_pct + '%.'),
-      cell('What we refuse to rank by',
-        'A logistic \u201Crecords a token\u201D model (train ' + c.train_n + ', test ' + c.test_n + ', split ' + c.cut_date +
-        ') discriminates weakly: AUC ' + c.auc + ', and token-record prevalence shifts ' + Math.round(c.base_rate * 100) +
-        '%\u2192' + Math.round(c.test_rate * 100) + '% across the split, so its Brier ' + c.brier_model + ' vs base-rate ' +
-        c.brier_base + ' is mostly that shift and age, not signal. It is shown as a warning and never used as a score. ' +
-        'This radar values a token if one comes; it does not predict whether or when.'));
+      cell('Token odds, cross-validated three ways',
+        'Logistic \u201Crecords a token\u201D model on generic features only (log TVL, age, chains, growth, category words; never a name). ' +
+        '5-fold CV over all ' + o.n + ': AUC ' + o.cv_auc + ' (folds ' + o.fold_aucs.join('/') + '), Brier ' + o.cv_brier +
+        ' vs base-rate ' + o.base_brier + ', log-loss ' + o.cv_logloss + '. Walk-forward over listing dates (n=' + o.walk_n +
+        '): AUC ' + o.walk_auc + ', Brier ' + o.walk_brier + ' vs ' + o.walk_base_brier + '. Ablations: no category words AUC ' +
+        o.ablation_no_category_auc + ', no age AUC ' + o.ablation_no_age_auc + '; label-shuffled placebos AUC ' +
+        o.placebo_auc_mean + ' (chance). Odds sit beside implied value and never move the ranking: value is conditional on a token existing.'));
   }
 
   function masthead() {
@@ -232,12 +235,13 @@
       el('h1', { text: 'What a token would be worth today, fitted and tested in the open' }),
       el('p', { class: 'lede', text: 'All ' + DATA.watchlist_size + ' watchlist protocols (record no token, \u2265$' +
         Math.round(DATA.floor_usd / 1e6) + 'M TVL) plus every rankable early protocol below that floor: ' + DATA.board_size +
-        ' rows, each with a costed farm/watch/skip verdict and a rank range. Implied value is this model\u2019s estimate, never a promise.' }),
+        ' rows, each with cross-validated token odds, a costed farm/watch/skip verdict and a rank range. Implied value is conditional on a token existing; odds say how token-like the record looks. Neither is a promise.' }),
       el('div', { class: 'stats' },
         el('div', { class: 'stat' }, el('b', { text: DATA.watchlist_size + ' / ' + DATA.watchlist_size }), el('span', { text: 'watchlist covered' })),
         el('div', { class: 'stat' }, el('b', { text: String(DATA.board_size) }), el('span', { text: 'board rows (' + DATA.early_size + ' early)' })),
         el('div', { class: 'stat' }, el('b', { text: counts.farm + ' farm \u00B7 ' + counts.watch + ' watch \u00B7 ' + counts.skip + ' skip' }), el('span', { text: 'costed verdicts' })),
-        el('div', { class: 'stat' }, el('b', { text: DATA.evidence.fit.radar3_test.median_abs_log10 + ' median |log10 err|' }), el('span', { text: 'held-out, later listings' }))
+        el('div', { class: 'stat' }, el('b', { text: DATA.evidence.fit.radar3_test.median_abs_log10 + ' median |log10 err|' }), el('span', { text: 'held-out, later listings' })),
+        el('div', { class: 'stat' }, el('b', { text: 'AUC ' + DATA.evidence.odds.cv_auc + ' \u00B7 Brier ' + DATA.evidence.odds.cv_brier }), el('span', { text: 'token odds, 5-fold CV (base ' + DATA.evidence.odds.base_brier + ')' }))
       ),
       evidenceStrip()
     );
@@ -322,6 +326,9 @@
           el('span', { class: 'num', text: fmtUsd(implied) })
         )),
         el('td', null,
+          el('div', { class: 'num', text: Math.round(r.token_odds * 100) + '% ' + r.odds_band }),
+          el('div', { class: 'sub', text: 'odds-weighted ' + fmtUsd(r.odds_weighted_value_usd) })),
+        el('td', null,
           el('span', { class: 'verdict ' + r.verdict, text: r.verdict.toUpperCase() }),
           el('div', { class: 'sub', text: (WATCH[r.slug] ? 'watchlist' : 'early') + ' \u00B7 break-even $' + r.break_even_usd }))
       );
@@ -338,6 +345,7 @@
             sortHeader('growth', '7d change'),
             sortHeader('age', 'Age, no token'),
             sortHeader('implied', 'Implied value'),
+            sortHeader('odds', 'Token odds'),
             el('th', { scope: 'col', text: 'Verdict' })
           )),
           tbody
@@ -384,23 +392,25 @@
   }
 
   function modelPanel() {
-    var m = DATA.model, f = DATA.evidence.fit;
+    var m = DATA.model, f = DATA.evidence.fit, o = DATA.evidence.odds;
     return el('section', { class: 'panel model' },
-      el('h2', { text: 'How implied value is computed (radar-3)' }),
+      el('h2', { text: 'How implied value and token odds are computed (radar-4)' }),
       el('p', { class: 'sub', text: 'Fitted on the snapshot\u2019s own token-record protocols, validated on later listings, refitted on all ' + f.final_n + '. No name is special-cased; scoreOf recomputes each row and checks it against board.json.' }),
       el('div', { class: 'formula' },
         'adj = clamp(growth \u00D7 maturity \u00D7 chains \u00D7 category, 0.50, 1.60)' + '\n' +
         'log10(mcap/adj) = ' + f.intercept_a.toFixed(4) + ' + ' + f.slope_b.toFixed(4) + ' \u00D7 log10(TVL)   (Huber IRLS)' + '\n' +
         'implied = round(adj \u00D7 10^(' + f.intercept_a.toFixed(3) + ' + ' + f.slope_b.toFixed(3) + ' \u00D7 log10(tvl)))' + '\n' +
         'growth = 1 + clamp(change_7d, -' + m.growth_cap + ', ' + m.growth_cap + ')/100 \u00D7 (' + m.growth_weight_up + ' up, ' + m.growth_weight_down + ' down)' + '\n' +
-        'maturity = ' + m.maturity_floor + ' + ' + m.maturity_range + ' \u00D7 sqrt(min(age,' + m.maturity_days + ')/' + m.maturity_days + ')   chains = 1 + ' + m.chain_step + ' \u00D7 min(chains-1,' + m.chain_max_extra + ')'
+        'maturity = ' + m.maturity_floor + ' + ' + m.maturity_range + ' \u00D7 sqrt(min(age,' + m.maturity_days + ')/' + m.maturity_days + ')   chains = 1 + ' + m.chain_step + ' \u00D7 min(chains-1,' + m.chain_max_extra + ')' + '\n' +
+        'token odds = logistic(log TVL, age, chains, growth, category words, chain flags)   5-fold CV AUC ' + o.cv_auc
       ),
       el('ul', null,
         el('li', { text: 'Held-out (train ' + f.train_n + ' listed before ' + f.cut_date + ', test ' + f.test_n + ' after): median |log10 error| ' + f.radar3_test.median_abs_log10 + ' (about ' + Math.pow(10, f.radar3_test.median_abs_log10).toFixed(1) + '\u00D7 typical miss), ' + f.radar3_test.within_2x_pct + '% within 2\u00D7, ' + f.radar3_test.within_5x_pct + '% within 5\u00D7. Retired radar-2 on the same test set: ' + f.radar2_test.median_abs_log10 + ' / ' + f.radar2_test.within_2x_pct + '% / ' + f.radar2_test.within_5x_pct + '%.' }),
         el('li', { text: 'Slope below 1: market cap grows slower than TVL, so a 10\u00D7 bigger protocol is worth about ' + Math.pow(10, f.slope_b).toFixed(1) + '\u00D7, not 10\u00D7. Radar-2\u2019s flat 0.22\u00D7TVL missed exactly this.' }),
         el('li', { text: 'Rank ranges come from a deterministic 27-point grid (slope \u00B10.03, growth weight \u00D70.5/1/1.5, maturity floor 0.6/0.7/0.8): #lo\u2013hi beside each rank is where the row lands across the grid.' }),
         el('li', { text: 'Verdicts are costed: capital tier + gas + time at $' + m.time_value_per_hour + '/hour + T-bill hurdle ' + (m.tbill_rate * 100) + '%/yr for the hold = break-even airdrop. FARM needs implied \u2265$15M, break-even \u22640.005% of implied, 7d change >-5%; SKIP on 7d fall \u226520%, implied <$4M, or break-even >0.05%; else WATCH.' }),
-        el('li', { text: 'Category durability from generic words only: core \u00D7' + m.category_core + ', bridge/staking-wrapper \u00D7' + m.category_wrapper + '. Unknown listing date uses ' + m.unknown_age_days + ' days.' })
+        el('li', { text: 'Category durability from generic words only: core \u00D7' + m.category_core + ', bridge/staking-wrapper \u00D7' + m.category_wrapper + '. Unknown listing date uses ' + m.unknown_age_days + ' days.' }),
+        el('li', { text: 'Token odds (radar-4): regularised logistic regression, 43 generic features, no protocol names. Out-of-fold on all ' + o.n + ' protocols: AUC ' + o.cv_auc + ', Brier ' + o.cv_brier + ' vs base-rate ' + o.base_brier + '; calibration quintiles predicted ' + o.quintiles.map(function (q) { return q.predicted; }).join('/') + ' vs observed ' + o.quintiles.map(function (q) { return q.observed; }).join('/') + '. Walk-forward by listing date is harder (AUC ' + o.walk_auc + ') because newer listings record tokens less often; placebos with shuffled labels score AUC ' + o.placebo_auc_mean + '. Odds never reorder the board; odds-weighted value = implied \u00D7 odds is a sensitivity line, not the rank.' })
       )
     );
   }
@@ -439,7 +449,7 @@
     ));
     var f = DATA.evidence.fit;
     dialog.appendChild(el('section', { class: 'detail-section' },
-      el('h3', { text: 'Implied value, step by step (radar-3)' }),
+      el('h3', { text: 'Implied value, step by step (radar-4)' }),
       el('div', { class: 'equation' },
         el('div', null, el('span', { text: 'TVL' }), el('b', { class: 'num', text: fmtUsd(row.tvl_usd) })),
         el('div', null, el('span', { text: 'power law 10^(' + state.model.intercept_a.toFixed(3) + ' + ' + state.model.slope_b.toFixed(3) + ' \u00D7 log10 TVL)' }), el('b', { class: 'num', text: fmtUsd(Math.round(s.power)) })),
@@ -456,6 +466,20 @@
         ' Held-out check: fitted before ' + f.cut_date + ', median |log10 error| ' + f.radar3_test.median_abs_log10 +
         ' on ' + f.test_n + ' later listings (' + f.radar3_test.within_2x_pct + '% within 2\u00D7). An estimate, not a price or a promise.' })
     ));
+    var o = DATA.evidence.odds;
+    dialog.appendChild(el('section', { class: 'detail-section' },
+      el('h3', { text: 'Token odds: ' + Math.round(row.token_odds * 100) + '% (' + row.odds_band + ')' }),
+      el('div', { class: 'equation' },
+        el('div', null, el('span', { text: 'records-a-token odds (logistic, generic features)' }), el('b', { class: 'num', text: row.token_odds.toFixed(3) })),
+        el('div', null, el('span', { text: 'snapshot base rate' }), el('b', { class: 'num', text: o.base_rate.toFixed(3) })),
+        el('div', { class: 'total' }, el('span', { text: 'odds-weighted value (sensitivity, not rank)' }), el('b', { class: 'num', text: fmtUsd(row.odds_weighted_value_usd) }))
+      ),
+      el('p', { class: 'sub', text: 'Cross-validated on all ' + o.n + ' protocols: AUC ' + o.cv_auc + ', Brier ' + o.cv_brier +
+        ' vs base-rate ' + o.base_brier + '; walk-forward AUC ' + o.walk_auc + '; shuffled-label placebos AUC ' + o.placebo_auc_mean +
+        '. Calibration quintiles (predicted \u2192 observed): ' +
+        o.quintiles.map(function (q) { return q.predicted + '\u2192' + q.observed; }).join(', ') +
+        '. Odds describe how token-like this record looks beside the snapshot; they do not predict a launch date and never move the rank.' })
+    ));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Costed verdict: ' + row.verdict.toUpperCase() }),
       el('div', { class: 'equation' },
@@ -465,7 +489,12 @@
         el('div', { class: 'total' }, el('span', { text: 'break-even airdrop' }), el('b', { class: 'num', text: '$' + row.break_even_usd + ' = ' + row.break_even_pct + '% of implied' }))
       ),
       el('p', { class: 'sub', text: row.verdict_reason + '. Rank range #' + row.rank_lo + '\u2013' + row.rank_hi +
-        ' across the perturbation grid; treat neighbours inside that range as effectively tied.' })
+        ' across the perturbation grid; treat neighbours inside that range as effectively tied.' }),
+      el('p', { class: 'sub', text: 'Wage sensitivity: break-even is $' +
+        (row.break_even_usd - row.hours * 15).toFixed(2) + ' if your time is free, $' + row.break_even_usd +
+        ' at $15/hour, $' + (row.break_even_usd + row.hours * 15).toFixed(2) + ' at $30/hour. Against odds-weighted value ' +
+        fmtUsd(row.odds_weighted_value_usd) + ' the $15/hour break-even is ' +
+        (100 * row.break_even_usd / Math.max(row.odds_weighted_value_usd, 1)).toFixed(4) + '%.' })
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),

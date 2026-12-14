@@ -1,4 +1,4 @@
-// Token Radar model, version radar-3: an evidence-first implied-value model.
+// Token Radar model, version radar-4: an evidence-first implied-value model.
 //
 // What changed from radar-2, and why: radar-2 asserted implied = 0.22 x TVL x multipliers.
 // Radar-3 instead FITS the relationship on the snapshot's own token-record protocols and
@@ -13,9 +13,17 @@
 // cap and a listing date are split at their median listed_at; the model is fitted on the
 // earlier half and scored on the later half (median |log10 error|, share within 2x / 5x),
 // beside the same scores for the retired radar-2 formula. The published a and b are then
-// refitted on every such protocol. A separate logistic "records a token" model was tested the
-// same way and did NOT beat the base rate out of sample, so it is reported as a calibration
-// warning and deliberately never used as a ranking score (see calibrationCheck).
+// refitted on every such protocol.
+//
+// Radar-4 adds a cross-validated token-odds model (see tokenOddsCheck): a regularised
+// logistic regression for "records a token" on generic snapshot features only (log TVL and
+// its square, age, chain count, capped 7d growth, missing-field flags, category-word and
+// chain indicators; never a protocol name). It is scored out of fold three ways: 5-fold CV
+// over all 758 protocols (deterministic slug-hash folds), an expanding walk-forward over
+// listing dates as a harder stress test, and label-shuffled placebos that must score at
+// chance. Ablations drop the category words and the age terms. The odds never move the
+// ranking (implied value stays conditional on a token existing, as the bounty asks); each
+// row carries its odds and an odds-weighted sensitivity value beside the conditional one.
 //
 // The board is accounting, not cherry-picking: every watchlist slug (the floor) plus EVERY
 // rankable pre-token protocol below the floor. Rankable excludes, in waterfall order, CEX,
@@ -28,6 +36,8 @@
 // hurdle on the capital for the hold. Break-even airdrop = that total; verdict farm/watch/skip
 // follows stated thresholds on implied value, break-even share and 7d change. Rank uncertainty
 // comes from a deterministic 27-point perturbation grid over slope, growth weight and maturity.
+
+import { createHash } from 'node:crypto';
 
 export interface SnapshotProtocol {
   slug: string; name: string; category: string | null; chains: string[];
@@ -55,7 +65,7 @@ export const MODEL_BASE: ModelConstants = {
   category_core: 1.05, category_wrapper: 0.92,
   tbill_rate: 0.045, time_value_per_hour: 15,
 };
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 export const LIVE_ROWS = 30;
 
 export interface FarmStep { text: string; cost: string; time: string }
@@ -70,6 +80,7 @@ export interface BoardRow {
   tvl_usd: number; change_7d: number | null; mcap_usd: number | null;
   listed_at: string | null; gecko_id: string | null; symbol: string | null;
   token_status: 'pre-token'; age_days: number | null; implied_value_usd: number;
+  token_odds: number; odds_band: string; odds_weighted_value_usd: number;
   rank_range: [number, number]; farm: FarmEconomics;
   model: { intercept_a: number; slope_b: number; adj: number; growth_multiplier: number;
     maturity_multiplier: number; chain_multiplier: number; category_multiplier: number };
@@ -79,6 +90,7 @@ export interface RadarRow {
   rank: number; slug: string; name: string; category: string | null; chains: string[];
   tvl_usd: number; change_7d: number | null; listed_at: string | null;
   age_days: number | null; implied_value_usd: number; adj: number;
+  token_odds: number; odds_band: string; odds_weighted_value_usd: number;
   growth_multiplier: number; maturity_multiplier: number;
   chain_multiplier: number; category_multiplier: number;
   rank_lo: number; rank_hi: number; verdict: Verdict; verdict_reason: string;
@@ -94,8 +106,12 @@ export interface Evidence {
   accounting: Record<string, number>;
   fit: { train_n: number; test_n: number; cut_date: string; final_n: number;
     intercept_a: number; slope_b: number; radar3_test: FitMetrics; radar2_test: FitMetrics };
-  calibration: { train_n: number; test_n: number; cut_date: string; base_rate: number;
-    test_rate: number; brier_model: number; brier_base: number; auc: number; beats_base_rate: boolean };
+  odds: { n: number; base_rate: number; cv_auc: number; fold_aucs: number[];
+    cv_brier: number; base_brier: number; cv_logloss: number;
+    walk_n: number; walk_auc: number; walk_brier: number; walk_base_brier: number;
+    ablation_no_category_auc: number; ablation_no_age_auc: number;
+    placebo_auc_mean: number; placebo_brier_mean: number;
+    quintiles: { n: number; predicted: number; observed: number }[] };
 }
 export interface RadarData {
   as_of: string; source: string; floor_usd: number; model: ModelConstants;
@@ -249,48 +265,178 @@ export function accounting(snapshot: Snapshot, board: BoardRow[]): Record<string
 }
 
 /**
- * Honest calibration check: can snapshot figures predict "records a token"? Logistic regression
- * (log TVL, age, chains, capped growth), time-split at median listed_at, scored by Brier against
- * the train base rate and by AUC. Reported either way; never used to rank.
+ * Cross-validated token-odds model: can snapshot figures predict "records a token"?
+ * Regularised logistic regression on generic features only — log TVL and its square, age
+ * (sqrt and linear, missing-date flag), chain count, capped 7d growth and its size,
+ * missing-change flag, TVL-by-age interaction, 24 category-word indicators and 8 chain
+ * indicators. No protocol name is ever a feature. Scored out of fold by 5-fold CV over
+ * every protocol (fold = sha256(slug) mod 5, so folds are fixed before any fitting), by an
+ * expanding walk-forward over listing dates, by two ablations, and by label-shuffled
+ * placebos. The final weights refit on all protocols and give each board row its odds.
+ * Odds never move the ranking: implied value stays conditional on a token existing.
  */
-export function calibrationCheck(snapshot: Snapshot): Evidence['calibration'] {
-  const listed = snapshot.protocols.filter((p) => p.listed_at !== null)
-    .sort((u, v) => (u.listed_at! < v.listed_at! ? -1 : u.listed_at! > v.listed_at! ? 1 : u.slug < v.slug ? -1 : 1));
-  const cut = listed[Math.floor(listed.length / 2)]!.listed_at!;
-  const train = listed.filter((p) => p.listed_at! < cut);
-  const test = listed.filter((p) => p.listed_at! >= cut);
-  const feats = (p: SnapshotProtocol): number[] => [
-    1, Math.log10(Math.max(p.tvl_usd, 1)) - 8,
-    Math.min(ageDays(snapshot.as_of, p.listed_at) ?? 270, 1460) / 365,
-    Math.min(p.chains.length, 6), clamp(p.change_7d ?? 0, -30, 30) / 100,
-  ];
-  const label = (p: SnapshotProtocol): number => (isPreToken(p) ? 0 : 1);
-  const w = [0, 0, 0, 0, 0];
-  for (let epoch = 0; epoch < 400; epoch++) {
-    const grad = [0, 0, 0, 0, 0];
-    for (const p of train) {
-      const x = feats(p);
-      const z = x.reduce((s, v, i) => s + v * w[i]!, 0);
-      const err = 1 / (1 + Math.exp(-z)) - label(p);
-      x.forEach((v, i) => { grad[i]! += err * v; });
+const ODDS_CATEGORY_WORDS = ['dex', 'lend', 'curator', 'allocator', 'yield', 'rwa', 'bridge',
+  'liquid staking', 'restak', 'staking', 'cex', 'deriv', 'cdp', 'stable', 'farm', 'liquidity',
+  'chain', 'launchpad', 'locker', 'insurance', 'prediction', 'options', 'basis', 'synthetic', 'privacy'];
+const ODDS_CHAINS = ['ethereum', 'base', 'arbitrum', 'solana', 'bsc', 'polygon', 'avalanche', 'tron'];
+type OddsMode = 'full' | 'nocat' | 'noage';
+
+export function tokenOddsFeatures(p: SnapshotProtocol, asOf: string, mode: OddsMode = 'full'): number[] {
+  const lt = Math.log10(Math.max(p.tvl_usd, 1)) - 8;
+  const ageYears = Math.min(ageDays(asOf, p.listed_at) ?? 270, 2920) / 365;
+  const growth = clamp(p.change_7d ?? 0, -30, 30) / 100;
+  const category = (p.category ?? '').toLowerCase();
+  const chains = p.chains.map((c) => c.toLowerCase());
+  const base = [1, lt, lt * lt, Math.sqrt(ageYears), ageYears,
+    Math.log1p(Math.min(p.chains.length, 8)), growth, Math.abs(growth),
+    p.change_7d === null ? 1 : 0, p.listed_at === null ? 1 : 0, lt * Math.sqrt(ageYears)];
+  const cat = ODDS_CATEGORY_WORDS.map((word) => (category.includes(word) ? 1 : 0));
+  const chainFlags = ODDS_CHAINS.map((name) => (chains.includes(name) ? 1 : 0));
+  if (mode === 'nocat') return [...base, ...chainFlags];
+  if (mode === 'noage') return [base[0]!, base[1]!, base[2]!, base[5]!, base[6]!, base[7]!, base[8]!, base[9]!, ...cat, ...chainFlags];
+  return [...base, ...cat, ...chainFlags];
+}
+
+function oddsTrain(X: number[][], y: number[]): number[] {
+  const w = new Array<number>(X[0]!.length).fill(0);
+  for (let epoch = 0; epoch < 600; epoch++) {
+    const grad = new Array<number>(w.length).fill(0);
+    for (let i = 0; i < X.length; i++) {
+      const x = X[i]!;
+      let z = 0;
+      for (let j = 0; j < w.length; j++) z += x[j]! * w[j]!;
+      const err = 1 / (1 + Math.exp(-clamp(z, -30, 30))) - y[i]!;
+      for (let j = 0; j < w.length; j++) grad[j]! += err * x[j]!;
     }
-    w.forEach((_, i) => { w[i]! -= 0.05 * (grad[i]! / train.length + (i === 0 ? 0 : 0.001 * w[i]!)); });
+    for (let j = 0; j < w.length; j++) w[j]! -= 0.5 * (grad[j]! / X.length + (j === 0 ? 0 : 0.001 * w[j]!));
   }
-  const prob = (p: SnapshotProtocol): number =>
-    1 / (1 + Math.exp(-feats(p).reduce((s, v, i) => s + v * w[i]!, 0)));
-  const base = train.reduce((s, p) => s + label(p), 0) / train.length;
-  const brier = (f: (p: SnapshotProtocol) => number): number =>
-    round(test.reduce((s, p) => s + (f(p) - label(p)) ** 2, 0) / test.length, 3);
-  const pos = test.filter((p) => label(p) === 1).map(prob);
-  const neg = test.filter((p) => label(p) === 0).map(prob);
-  let wins = 0;
-  for (const u of pos) for (const v of neg) wins += u > v ? 1 : u === v ? 0.5 : 0;
-  const brierModel = brier(prob);
-  const brierBase = brier(() => base);
-  return { train_n: train.length, test_n: test.length, cut_date: cut, base_rate: round(base, 3),
-    test_rate: round(test.reduce((s, p) => s + label(p), 0) / test.length, 3),
-    brier_model: brierModel, brier_base: brierBase,
-    auc: round(wins / Math.max(pos.length * neg.length, 1), 3), beats_base_rate: brierModel < brierBase };
+  return w;
+}
+function oddsProb(w: number[], x: number[]): number {
+  let z = 0;
+  for (let j = 0; j < w.length; j++) z += x[j]! * w[j]!;
+  return 1 / (1 + Math.exp(-clamp(z, -30, 30)));
+}
+/** Rank AUC with tie-averaged ranks. */
+function aucOf(pred: number[], y: number[]): number {
+  const order = pred.map((v, i) => ({ v, i })).sort((u, v) => u.v - v.v);
+  const ranks = new Array<number>(pred.length).fill(0);
+  for (let i = 0; i < order.length;) {
+    let j = i;
+    while (j + 1 < order.length && order[j + 1]!.v === order[i]!.v) j++;
+    for (let k = i; k <= j; k++) ranks[order[k]!.i] = (i + j) / 2 + 1;
+    i = j + 1;
+  }
+  let posRank = 0; let pos = 0;
+  y.forEach((label, i) => { if (label === 1) { posRank += ranks[i]!; pos++; } });
+  const neg = y.length - pos;
+  return pos === 0 || neg === 0 ? 0.5 : (posRank - pos * (pos + 1) / 2) / (pos * neg);
+}
+const brierOf = (pred: number[], y: number[]): number =>
+  pred.reduce((s, v, i) => s + (v - y[i]!) ** 2, 0) / Math.max(pred.length, 1);
+/** Deterministic PRNG for placebo label shuffles; same seeds, same shuffles, every run. */
+function mulberry32(seed: number): () => number {
+  let t = seed >>> 0;
+  return () => {
+    t += 0x6d2b79f5;
+    let r = Math.imul(t ^ (t >>> 15), 1 | t);
+    r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
+    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export function tokenOddsCheck(snapshot: Snapshot):
+  { evidence: Evidence['odds']; oddsBySlug: Map<string, number> } {
+  const rows = [...snapshot.protocols].sort((u, v) => (u.slug < v.slug ? -1 : 1));
+  const label = rows.map((p) => (isPreToken(p) ? 0 : 1));
+  const foldOf = rows.map((p) => parseInt(createHash('sha256').update(p.slug).digest('hex').slice(0, 8), 16) % 5);
+
+  // Out-of-fold predictions for one feature mode; placeboSeed shuffles train labels first.
+  const crossValidate = (mode: OddsMode, placeboSeed: number | null = null):
+    { pred: number[]; base: number[]; foldAucs: number[] } => {
+    const X = rows.map((p) => tokenOddsFeatures(p, snapshot.as_of, mode));
+    const pred = new Array<number>(rows.length).fill(0);
+    const base = new Array<number>(rows.length).fill(0);
+    const foldAucs: number[] = [];
+    const rng = placeboSeed === null ? null : mulberry32(placeboSeed);
+    for (let fold = 0; fold < 5; fold++) {
+      const trainIdx = rows.map((_, i) => i).filter((i) => foldOf[i] !== fold);
+      const testIdx = rows.map((_, i) => i).filter((i) => foldOf[i] === fold);
+      let yTrain = trainIdx.map((i) => label[i]!);
+      if (rng !== null) {
+        yTrain = [...yTrain];
+        for (let i = yTrain.length - 1; i > 0; i--) {
+          const j = Math.floor(rng() * (i + 1));
+          [yTrain[i], yTrain[j]] = [yTrain[j]!, yTrain[i]!];
+        }
+      }
+      const w = oddsTrain(trainIdx.map((i) => X[i]!), yTrain);
+      const baseRate = trainIdx.reduce((s, i) => s + label[i]!, 0) / trainIdx.length;
+      for (const i of testIdx) { pred[i] = oddsProb(w, X[i]!); base[i] = baseRate; }
+      foldAucs.push(round(aucOf(testIdx.map((i) => pred[i]!), testIdx.map((i) => label[i]!)), 3));
+    }
+    return { pred, base, foldAucs };
+  };
+
+  const cv = crossValidate('full');
+  const noCat = crossValidate('nocat');
+  const noAge = crossValidate('noage');
+  const placebos = [1, 2, 3, 4, 5].map((seed) => crossValidate('full', seed));
+
+  // Walk-forward stress test: expanding train window over listing dates, five test blocks.
+  const listed = rows.filter((p) => p.listed_at !== null)
+    .sort((u, v) => (u.listed_at! < v.listed_at! ? -1 : u.listed_at! > v.listed_at! ? 1 : u.slug < v.slug ? -1 : 1));
+  const listedX = listed.map((p) => tokenOddsFeatures(p, snapshot.as_of));
+  const listedY = listed.map((p) => (isPreToken(p) ? 0 : 1));
+  const bounds = [0.4, 0.52, 0.64, 0.76, 0.88, 1].map((f) => Math.floor(listed.length * f));
+  const walkPred: number[] = []; const walkY: number[] = []; const walkBase: number[] = [];
+  for (let block = 0; block < 5; block++) {
+    const trainEnd = bounds[block]!; const testEnd = bounds[block + 1]!;
+    const w = oddsTrain(listedX.slice(0, trainEnd), listedY.slice(0, trainEnd));
+    const baseRate = listedY.slice(0, trainEnd).reduce((s, v) => s + v, 0) / trainEnd;
+    for (let i = trainEnd; i < testEnd; i++) {
+      walkPred.push(oddsProb(w, listedX[i]!)); walkY.push(listedY[i]!); walkBase.push(baseRate);
+    }
+  }
+
+  // Calibration quintiles of the out-of-fold predictions: predicted vs observed rate.
+  const byPred = rows.map((_, i) => i).sort((u, v) => cv.pred[u]! - cv.pred[v]!);
+  const quintiles = [0, 1, 2, 3, 4].map((q) => {
+    const slice = byPred.slice(Math.floor(rows.length * q / 5), Math.floor(rows.length * (q + 1) / 5));
+    return { n: slice.length,
+      predicted: round(slice.reduce((s, i) => s + cv.pred[i]!, 0) / slice.length, 3),
+      observed: round(slice.reduce((s, i) => s + label[i]!, 0) / slice.length, 3) };
+  });
+
+  const finalW = oddsTrain(rows.map((p) => tokenOddsFeatures(p, snapshot.as_of)), label);
+  const oddsBySlug = new Map(rows.map((p) => [p.slug, oddsProb(finalW, tokenOddsFeatures(p, snapshot.as_of))]));
+  const mean = (xs: number[]): number => xs.reduce((s, v) => s + v, 0) / xs.length;
+  return {
+    oddsBySlug,
+    evidence: {
+      n: rows.length, base_rate: round(mean(label), 3),
+      cv_auc: round(aucOf(cv.pred, label), 3), fold_aucs: cv.foldAucs,
+      cv_brier: round(brierOf(cv.pred, label), 3), base_brier: round(brierOf(cv.base, label), 3),
+      cv_logloss: round(-mean(cv.pred.map((v, i) =>
+        label[i]! * Math.log(Math.max(v, 1e-9)) + (1 - label[i]!) * Math.log(Math.max(1 - v, 1e-9)))), 3),
+      walk_n: walkY.length, walk_auc: round(aucOf(walkPred, walkY), 3),
+      walk_brier: round(brierOf(walkPred, walkY), 3), walk_base_brier: round(brierOf(walkBase, walkY), 3),
+      ablation_no_category_auc: round(aucOf(noCat.pred, label), 3),
+      ablation_no_age_auc: round(aucOf(noAge.pred, label), 3),
+      placebo_auc_mean: round(mean(placebos.map((r) => aucOf(r.pred, label))), 3),
+      placebo_brier_mean: round(mean(placebos.map((r) => brierOf(r.pred, label))), 3),
+      quintiles,
+    },
+  };
+}
+
+/** Plain-language odds band shown beside the number, so a reader need not parse decimals. */
+export function oddsBand(odds: number): string {
+  if (odds >= 0.75) return 'high';
+  if (odds >= 0.55) return 'leaning yes';
+  if (odds >= 0.4) return 'coin-flip';
+  if (odds >= 0.25) return 'leaning no';
+  return 'low';
 }
 
 function capitalFor(p: SnapshotProtocol): number {
@@ -412,14 +558,18 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     });
   }
 
+  const odds = tokenOddsCheck(snapshot);
   const board: BoardRow[] = ranked.map(({ p, implied }, i) => {
     const adj = adjustment(p, snapshot.as_of, model);
     const farm = farmEconomics(p, adj.age, implied, model);
+    const tokenOdds = odds.oddsBySlug.get(p.slug) ?? 0;
     return {
       rank: i + 1, slug: p.slug, name: p.name, category: p.category, chains: p.chains,
       tvl_usd: p.tvl_usd, change_7d: p.change_7d, mcap_usd: p.mcap_usd, listed_at: p.listed_at,
       gecko_id: p.gecko_id, symbol: p.symbol, token_status: 'pre-token', age_days: adj.age,
-      implied_value_usd: implied, rank_range: [lo.get(p.slug)!, hi.get(p.slug)!], farm,
+      implied_value_usd: implied, token_odds: round(tokenOdds, 4), odds_band: oddsBand(tokenOdds),
+      odds_weighted_value_usd: Math.max(1, Math.round(implied * tokenOdds)),
+      rank_range: [lo.get(p.slug)!, hi.get(p.slug)!], farm,
       model: { intercept_a: model.intercept_a, slope_b: model.slope_b, adj: round(adj.adj, 4),
         growth_multiplier: round(adj.growth, 4), maturity_multiplier: round(adj.maturity, 4),
         chain_multiplier: round(adj.chains, 4), category_multiplier: round(adj.category, 4) },
@@ -440,7 +590,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       intercept_a: model.intercept_a, slope_b: model.slope_b,
       radar3_test: metrics(test, (p) => impliedWith(p, snapshot.as_of, model, trainFit.a, trainFit.b)),
       radar2_test: metrics(test, (p) => radar2Implied(p, snapshot.as_of)) },
-    calibration: calibrationCheck(snapshot),
+    odds: odds.evidence,
   };
   const radar: RadarData = {
     as_of: snapshot.as_of, source: snapshot.source, floor_usd: snapshot.floor_usd, model,
@@ -452,6 +602,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       rank: r.rank, slug: r.slug, name: r.name, category: r.category, chains: r.chains,
       tvl_usd: r.tvl_usd, change_7d: r.change_7d, listed_at: r.listed_at, age_days: r.age_days,
       implied_value_usd: r.implied_value_usd, adj: r.model.adj,
+      token_odds: r.token_odds, odds_band: r.odds_band, odds_weighted_value_usd: r.odds_weighted_value_usd,
       growth_multiplier: r.model.growth_multiplier, maturity_multiplier: r.model.maturity_multiplier,
       chain_multiplier: r.model.chain_multiplier, category_multiplier: r.model.category_multiplier,
       rank_lo: r.rank_range[0], rank_hi: r.rank_range[1], verdict: r.farm.verdict,

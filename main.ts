@@ -1,8 +1,9 @@
 // Token Radar entry point (Node 22, standard library only).
 //
 // Reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), scores the
-// pre-token universe with the radar-3 evidence-first model in lib/model.ts (Huber power-law
-// fit, held-out validation, full-universe accounting, costed verdicts), writes the board to
+// pre-token universe with the radar-4 evidence-first model in lib/model.ts (Huber power-law
+// fit, held-out validation, cross-validated token odds, full-universe accounting, costed
+// verdicts), writes the board to
 // /output/board.json and the dashboard dataset to /output/data.js, copies dashboard/ and
 // screenshots/ into /output, and writes /output/dossier.json last with the vendored
 // make.fun library, exactly as the scorer rebuilds it.
@@ -88,5 +89,6 @@ writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEX
 
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
+    `token radar: token odds 5-fold CV AUC ${radar.evidence.odds.cv_auc}, Brier ${radar.evidence.odds.cv_brier} vs base ${radar.evidence.odds.base_brier}, walk-forward AUC ${radar.evidence.odds.walk_auc}, placebo AUC ${radar.evidence.odds.placebo_auc_mean}\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (${dashFiles.length} files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );
