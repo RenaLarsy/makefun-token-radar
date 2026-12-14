@@ -1,7 +1,8 @@
 // Token Radar entry point (Node 22, standard library only).
 //
 // Reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), scores the
-// pre-token universe with the radar-2 model in lib/model.ts, writes the ranked board to
+// pre-token universe with the radar-3 evidence-first model in lib/model.ts (Huber power-law
+// fit, held-out validation, full-universe accounting, costed verdicts), writes the board to
 // /output/board.json and the dashboard dataset to /output/data.js, copies dashboard/ and
 // screenshots/ into /output, and writes /output/dossier.json last with the vendored
 // make.fun library, exactly as the scorer rebuilds it.
